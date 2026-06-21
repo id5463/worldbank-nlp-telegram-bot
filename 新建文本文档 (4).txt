@@ -1,0 +1,57 @@
+# baidu_translate.py
+
+import hashlib
+import random
+import requests
+
+def load_config(config_path):
+    """
+    从配置文件中加载百度翻译的 app_id 和 secret_key
+    """
+    app_id = None
+    secret_key = None
+    with open(config_path, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith('baidu_app_id = '):
+                app_id = line.replace('baidu_app_id = ', '').strip()
+            elif line.startswith('baidu_secret_key = '):
+                secret_key = line.replace('baidu_secret_key = ', '').strip()
+    if not app_id or not secret_key:
+        raise ValueError("无法从配置文件中正确读取 baidu_app_id 或 baidu_secret_key")
+    return app_id, secret_key
+
+
+class BaiduTranslator:
+    def __init__(self, app_id, secret_key):
+        self.app_id = app_id
+        self.secret_key = secret_key
+        self.api_url = "https://fanyi-api.baidu.com/api/trans/vip/translate"
+
+    def _sign(self, query, salt):
+        string = self.app_id + query + str(salt) + self.secret_key
+        return hashlib.md5(string.encode()).hexdigest()
+
+    def translate(self, text, to_lang, from_lang="auto"):
+        salt = random.randint(100000, 999999)
+        sign = self._sign(text, salt)
+
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+        data = {
+            "q": text,
+            "from": from_lang,
+            "to": to_lang,
+            "appid": self.app_id,
+            "salt": salt,
+            "sign": sign
+        }
+
+        try:
+            response = requests.post(self.api_url, data=data, headers=headers)
+            result = response.json()
+            if "trans_result" in result:
+                return "\n".join([item["dst"] for item in result["trans_result"]])
+            else:
+                return f"Error: {result}"
+        except Exception as e:
+            return f"Request failed: {e}"

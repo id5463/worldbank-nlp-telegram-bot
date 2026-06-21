@@ -1,0 +1,682 @@
+import csv
+import json
+import requests
+import re
+import time
+from difflib import get_close_matches
+
+class FredNLP:
+    """
+    FRED NLP 模块，通过自然语言查询调用 FRED API，支持所有 31 个端点。
+    使用 DeepSeek API 解析自然语言，基于 CSV 文件对所有非空参数进行模糊匹配。
+    模糊匹配保证输出结果，不使用默认值。
+    依赖文件：
+    - config.txt: 存储 API 密钥 (fred_api_key, deepseek_api_key)。
+    - fred_series.csv: 系列元数据，用于模糊匹配 series_id、frequency 等，支持复杂查询。
+    - fred_categories.csv: 类别元数据，用于模糊匹配 category_id，支持类别查询。
+    - fred_tags.csv: 标签元数据，用于模糊匹配 tag_names，支持标签筛选。
+    """
+
+    def __init__(
+        self,
+        config_path="config.txt",
+        series_file="fred_series.csv",
+        categories_file="fred_categories.csv",
+        tags_file="fred_tags.csv",
+        fred_key_name="fred_api_key",
+        deepseek_key_name="deepseek_api_key"
+    ):
+        """
+        初始化 FredNLP 模块，加载配置文件和 CSV 数据。
+
+        Args:
+            config_path (str): API 密钥配置文件路径，格式为 key=value。
+            series_file (str): 系列 CSV 文件路径，包含 series_id,name,frequency_short 等。
+            categories_file (str): 类别 CSV 文件路径，包含 category_id,name,parent_id 等。
+            tags_file (str): 标签 CSV 文件路径，包含 tag_name,group_id 等。
+            fred_key_name (str): FRED API 密钥名称。
+            deepseek_key_name (str): DeepSeek API 密钥名称。
+        """
+        self.config_path = config_path
+        self.series_file = series_file
+        self.categories_file = categories_file
+        self.tags_file = tags_file
+        self.fred_key_name = fred_key_name
+        self.deepseek_key_name = deepseek_key_name
+        self.api_url = "https://api.deepseek.com/v1/chat/completions"
+        self.fred_base_url = "https://api.stlouisfed.org/fred"
+
+        # FRED API 端点定义，包含所有 31 个端点及其必填/可选参数
+        self.endpoints = {
+            "category": {
+                "path": "/category",
+                "required": ["category_id"],
+                "optional": []
+            },
+            "category/children": {
+                "path": "/category/children",
+                "required": ["category_id"],
+                "optional": []
+            },
+            "category/related": {
+                "path": "/category/related",
+                "required": ["category_id"],
+                "optional": []
+            },
+            "category/series": {
+                "path": "/category/series",
+                "required": ["category_id"],
+                "optional": ["order_by", "sort_order", "filter_variable", "filter_value", "tag_names"]
+            },
+            "category/tags": {
+                "path": "/category/tags",
+                "required": ["category_id"],
+                "optional": ["tag_names", "tag_group_id", "order_by"]
+            },
+            "category/related_tags": {
+                "path": "/category/related_tags",
+                "required": ["category_id", "tag_names"],
+                "optional": ["exclude_tag_names", "tag_group_id", "order_by"]
+            },
+            "series": {
+                "path": "/series",
+                "required": ["series_id"],
+                "optional": []
+            },
+            "series/categories": {
+                "path": "/series/categories",
+                "required": ["series_id"],
+                "optional": []
+            },
+            "series/observations": {
+                "path": "/series/observations",
+                "required": ["series_id"],
+                "optional": [
+                    "observation_start", "observation_end", "frequency", "aggregation_method",
+                    "output_type", "units", "vintage_dates"
+                ]
+            },
+            "series/release": {
+                "path": "/series/release",
+                "required": ["series_id"],
+                "optional": []
+            },
+            "series/search": {
+                "path": "/series/search",
+                "required": ["search_text"],
+                "optional": [
+                    "search_type", "order_by", "sort_order", "filter_variable",
+                    "filter_value", "tag_names", "exclude_tag_names"
+                ]
+            },
+            "series/search/tags": {
+                "path": "/series/search/tags",
+                "required": ["series_search_text"],
+                "optional": ["tag_names", "exclude_tag_names", "tag_group_id", "order_by"]
+            },
+            "series/search/related_tags": {
+                "path": "/series/search/related_tags",
+                "required": ["series_search_text", "tag_names"],
+                "optional": ["exclude_tag_names", "tag_group_id", "order_by"]
+            },
+            "series/tags": {
+                "path": "/series/tags",
+                "required": ["series_id"],
+                "optional": []
+            },
+            "series/updates": {
+                "path": "/series/updates",
+                "required": [],
+                "optional": ["filter_value", "start_time", "end_time", "order_by"]
+            },
+            "series/vintagedates": {
+                "path": "/series/vintagedates",
+                "required": ["series_id"],
+                "optional": []
+            },
+            "releases": {
+                "path": "/releases",
+                "required": [],
+                "optional": ["order_by", "sort_order"]
+            },
+            "releases/dates": {
+                "path": "/releases/dates",
+                "required": [],
+                "optional": ["include_release_dates_with_no_data"]
+            },
+            "release": {
+                "path": "/release",
+                "required": ["release_id"],
+                "optional": []
+            },
+            "release/dates": {
+                "path": "/release/dates",
+                "required": ["release_id"],
+                "optional": ["include_release_dates_with_no_data"]
+            },
+            "release/series": {
+                "path": "/release/series",
+                "required": ["release_id"],
+                "optional": ["order_by", "sort_order", "tag_names", "exclude_tag_names"]
+            },
+            "release/sources": {
+                "path": "/release/sources",
+                "required": ["release_id"],
+                "optional": []
+            },
+            "release/tags": {
+                "path": "/release/tags",
+                "required": ["release_id"],
+                "optional": ["tag_names", "tag_group_id", "order_by"]
+            },
+            "release/related_tags": {
+                "path": "/release/related_tags",
+                "required": ["release_id", "tag_names"],
+                "optional": ["exclude_tag_names", "tag_group_id", "order_by"]
+            },
+            "release/tables": {
+                "path": "/release/tables",
+                "required": ["release_id"],
+                "optional": ["element_id", "include_observation_values"]
+            },
+            "sources": {
+                "path": "/sources",
+                "required": [],
+                "optional": ["order_by"]
+            },
+            "source": {
+                "path": "/source",
+                "required": ["source_id"],
+                "optional": []
+            },
+            "source/releases": {
+                "path": "/source/releases",
+                "required": ["source_id"],
+                "optional": ["order_by"]
+            },
+            "tags": {
+                "path": "/tags",
+                "required": [],
+                "optional": ["tag_group_id", "search_text", "order_by"]
+            },
+            "related_tags": {
+                "path": "/related_tags",
+                "required": ["tag_names"],
+                "optional": ["exclude_tag_names", "tag_group_id", "order_by"]
+            },
+            "tags/series": {
+                "path": "/tags/series",
+                "required": ["tag_names"],
+                "optional": ["exclude_tag_names", "order_by", "sort_order"]
+            }
+        }
+
+        # 标准值列表，用于非 CSV 参数的模糊匹配
+        self.standard_values = {
+            "frequency": ["m", "q", "a", "d", "w", "bw", "sa", "ssa"],
+            "units": ["lin", "log", "pch", "pca", "cch", "cca", "dec"],
+            "aggregation_method": ["avg", "sum", "eop"],
+            "output_type": ["1", "2", "3", "4"],
+            "order_by": [
+                "series_id", "title", "frequency", "units", "seasonal_adjustment",
+                "realtime_start", "realtime_end", "last_updated", "observation_start",
+                "observation_end", "popularity", "group_popularity"
+            ],
+            "sort_order": ["asc", "desc"],
+            "filter_variable": ["frequency", "units", "seasonal_adjustment"],
+            "tag_group_id": ["geo", "geot", "rls", "src", "freq", "gen"],
+            "include_observation_values": ["true", "false"],
+            "search_type": ["full_text", "series_id"]
+        }
+
+        # 初始化数据存储
+        self.series = {}  # name.lower() -> series_id
+        self.series_notes = {}  # series_id -> notes
+        self.series_frequencies = {}  # series_id -> frequency_short
+        self.series_ids = set()
+        self.categories = {}  # name.lower() -> category_id
+        self.category_ids = set()
+        self.tags = set()  # tag_names
+        self.tag_notes = {}  # tag_name -> notes
+
+        # 加载 API 密钥和数据
+        self._load_config()
+        self._load_data()
+
+    def _load_config(self):
+        """从 config.txt 加载 API 密钥，避免硬编码。"""
+        try:
+            with open(self.config_path, "r", encoding="utf-8") as f:
+                config = dict(line.strip().split("=", 1) for line in f if "=" in line)
+            self.fred_api_key = config.get(self.fred_key_name)
+            self.deepseek_api_key = config.get(self.deepseek_key_name)
+            if not self.fred_api_key or not self.deepseek_api_key:
+                raise ValueError("配置文件缺少 fred_api_key 或 deepseek_api_key")
+        except FileNotFoundError:
+            raise FileNotFoundError(f"找不到配置文件: {self.config_path}")
+        except Exception as e:
+            raise ValueError(f"加载配置文件失败: {e}")
+
+    def _load_data(self):
+        """
+        加载 CSV 数据，用于模糊匹配所有非空参数。
+        - fred_series.csv: 支持 series_id、frequency、units 等模糊匹配。
+        - fred_categories.csv: 支持 category_id 模糊匹配。
+        - fred_tags.csv: 支持 tag_names 模糊匹配。
+        """
+        try:
+            # 加载 fred_series.csv
+            with open(self.series_file, "r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                expected_fields = [
+                    "series_id", "name", "frequency_short", "units_short",
+                    "seasonal_adjustment_short", "notes", "popularity",
+                    "last_updated", "observation_start", "observation_end"
+                ]
+                if not all(field in reader.fieldnames for field in ["series_id", "name"]):
+                    raise ValueError("fred_series.csv 缺少 series_id 或 name 字段")
+                for row in reader:
+                    series_id = row["series_id"].strip().upper()
+                    name = row["name"].strip().lower()
+                    notes = row.get("notes", "").strip().lower()
+                    frequency = row.get("frequency_short", "").strip().lower()
+                    if series_id and name:
+                        self.series[name] = series_id
+                        self.series_ids.add(series_id)
+                        if notes:
+                            self.series_notes[series_id] = notes
+                        if frequency:
+                            self.series_frequencies[series_id] = frequency
+                    else:
+                        print(f"[警告] 跳过无效系列行: series_id={series_id}, name={name}")
+
+            # 加载 fred_categories.csv
+            with open(self.categories_file, "r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                if not all(field in reader.fieldnames for field in ["category_id", "name"]):
+                    raise ValueError("fred_categories.csv 缺少 category_id 或 name 字段")
+                for row in reader:
+                    category_id = row["category_id"].strip()
+                    name = row["name"].strip().lower()
+                    if category_id and name:
+                        self.categories[name] = category_id
+                        self.category_ids.add(category_id)
+                    else:
+                        print(f"[警告] 跳过无效类别行: category_id={category_id}, name={name}")
+
+            # 加载 fred_tags.csv
+            with open(self.tags_file, "r", encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f)
+                if "tag_name" not in reader.fieldnames:
+                    raise ValueError("fred_tags.csv 缺少 tag_name 字段")
+                for row in reader:
+                    tag_name = row["tag_name"].strip().lower()
+                    notes = row.get("notes", "").strip().lower()
+                    if tag_name:
+                        self.tags.add(tag_name)
+                        if notes:
+                            self.tag_notes[tag_name] = notes
+                    else:
+                        print(f"[警告] 跳过无效标签行: tag_name={tag_name}")
+
+            # 验证 CSV 数据是否为空
+            if not self.series_ids:
+                raise ValueError("fred_series.csv 无有效数据")
+            if not self.category_ids:
+                raise ValueError("fred_categories.csv 无有效数据")
+            if not self.tags:
+                raise ValueError("fred_tags.csv 无有效数据")
+
+        except FileNotFoundError as e:
+            raise FileNotFoundError(f"找不到文件: {e}")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"文件编码错误: {e}")
+        except Exception as e:
+            raise ValueError(f"加载数据时发生未知错误: {e}")
+
+    def _extract_json_from_text(self, text):
+        """从 DeepSeek API 响应中提取 JSON。"""
+        try:
+            match = re.search(r"\{.*\}", text, re.DOTALL)
+            if match:
+                json_str = match.group(0)
+                return json.loads(json_str)
+            raise ValueError("未能从模型返回中提取 JSON 对象")
+        except Exception as e:
+            print(f"[错误] JSON 解析失败: {e}\n原始文本: {text}")
+            raise
+
+    def _extract_parameters(self, nl_query):
+        """
+        通过 DeepSeek API 解析自然语言查询，生成 FRED API 参数。
+        支持所有端点和参数，可选参数未识别时设为 null。
+        """
+        def do_request():
+            headers = {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.deepseek_api_key}"
+            }
+            prompt = (
+                "你是一个用于 FRED API 的参数生成助手，用户会输入自然语言请求，请你将其转换为以下 JSON 结构：\n"
+                "{\n"
+                "  \"endpoint\": <端点名称，如 'series/observations'>,\n"
+                "  \"parameters\": {\n"
+                "    \"series_id\": <系列 ID，如 'UNRATE' 或 null>,\n"
+                "    \"category_id\": <类别 ID，如 '125' 或 null>,\n"
+                "    \"tag_names\": <标签列表，如 ['usa', 'monthly'] 或 null>,\n"
+                "    \"search_text\": <搜索文本，如 'unemployment rate' 或 null>,\n"
+                "    \"series_search_text\": <系列搜索文本，如 'unemployment' 或 null>,\n"
+                "    \"release_id\": <发布 ID，如 '53' 或 null>,\n"
+                "    \"source_id\": <来源 ID，如 '1' 或 null>,\n"
+                "    \"observation_start\": <起始日期，如 '2010-01-01' 或 null>,\n"
+                "    \"observation_end\": <结束日期，如 '2020-12-31' 或 null>,\n"
+                "    \"frequency\": <频率，如 'm' 或 null>,\n"
+                "    \"units\": <单位，如 'pch' 或 null>,\n"
+                "    \"aggregation_method\": <聚合方法，如 'avg' 或 null>,\n"
+                "    \"output_type\": <输出类型，如 '1' 或 null>,\n"
+                "    \"vintage_dates\": <历史日期，如 '2020-01-01' 或 null>,\n"
+                "    \"order_by\": <排序字段，如 'series_id' 或 null>,\n"
+                "    \"sort_order\": <排序顺序，如 'asc' 或 null>,\n"
+                "    \"filter_variable\": <过滤变量，如 'frequency' 或 null>,\n"
+                "    \"filter_value\": <过滤值，如 'monthly' 或 null>,\n"
+                "    \"tag_group_id\": <标签组，如 'geo' 或 null>,\n"
+                "    \"exclude_tag_names\": <排除标签，如 ['annual'] 或 null>,\n"
+                "    \"include_observation_values\": <是否包含观测值，如 'true' 或 null>,\n"
+                "    \"element_id\": <元素 ID，如 '123' 或 null>\n"
+                "  }\n"
+                "}\n"
+                "要求：\n"
+                "- 选择最合适的端点，基于用户意图（如请求数据用 'series/observations'，请求类别用 'category'）。\n"
+                "- 只填充相关参数，未提及的参数设为 null。\n"
+                "- tag_names 和 exclude_tag_names 为数组格式，分号分隔多个标签。\n"
+                "- frequency 识别：'月度'/'monthly' → 'm', '季度'/'quarterly' → 'q', '年度'/'annual' → 'a'，否则 null。\n"
+                "- 不允许输出解释、注释或自然语言说明；只输出 JSON 格式。"
+            )
+            payload = {
+                "model": "deepseek-chat",
+                "messages": [
+                    {"role": "system", "content": prompt},
+                    {"role": "user", "content": nl_query}
+                ]
+            }
+            response = requests.post(self.api_url, headers=headers, json=payload, timeout=10)
+            response.raise_for_status()
+            content = response.json()["choices"][0]["message"]["content"]
+            return self._extract_json_from_text(content)
+
+        max_retries = 5
+        for attempt in range(1, max_retries + 1):
+            try:
+                return do_request()
+            except Exception as e:
+                print(f"[重试 {attempt}/{max_retries}] 错误: {e}")
+                time.sleep(1)
+        print("[错误] 参数提取失败: 超过最大重试次数")
+        return None
+
+    def _resolve_series_id(self, series_name_or_id):
+        """
+        模糊匹配 series_id，基于 fred_series.csv 的 name 和 notes。
+        保证返回一个结果，抛出错误如果无匹配。
+        """
+        if not series_name_or_id:
+            raise ValueError("series_id 不能为空")
+
+        series_id = series_name_or_id.strip().upper()
+        if series_id in self.series_ids:
+            return series_id
+
+        name = series_name_or_id.strip().lower()
+        if name in self.series:
+            return self.series[name]
+
+        # 模糊匹配 name
+        names = list(self.series.keys())
+        if names:
+            closest = get_close_matches(name, names, n=1)
+            if closest:
+                return self.series[closest[0]]
+
+        # 模糊匹配 notes
+        for sid, notes in self.series_notes.items():
+            if name in notes:
+                return sid
+
+        # 返回最相似的 name
+        if names:
+            closest = get_close_matches(name, names, n=1, cutoff=0.0)
+            return self.series[closest[0]]
+
+        raise ValueError(f"无法为 series_id 找到匹配: {series_name_or_id}")
+
+    def _resolve_category_id(self, category_name_or_id):
+        """
+        模糊匹配 category_id，基于 fred_categories.csv 的 name。
+        保证返回一个结果，抛出错误如果无匹配。
+        """
+        if not category_name_or_id:
+            raise ValueError("category_id 不能为空")
+
+        category_id = str(category_name_or_id).strip()
+        if category_id in self.category_ids:
+            return category_id
+
+        name = category_name_or_id.strip().lower()
+        if name in self.categories:
+            return self.categories[name]
+
+        names = list(self.categories.keys())
+        if names:
+            closest = get_close_matches(name, names, n=1)
+            if closest:
+                return self.categories[closest[0]]
+
+            closest = get_close_matches(name, names, n=1, cutoff=0.0)
+            return self.categories[closest[0]]
+
+        raise ValueError(f"无法为 category_id 找到匹配: {category_name_or_id}")
+
+    def _resolve_tag_names(self, tag_names):
+        """
+        模糊匹配 tag_names，基于 fred_tags.csv 的 tag_name 和 notes。
+        保证返回一个结果，抛出错误如果无匹配。
+        """
+        if not tag_names:
+            raise ValueError("tag_names 不能为空")
+
+        if isinstance(tag_names, str):
+            tag_names = tag_names.split(";")
+        resolved_tags = []
+        for tag in tag_names:
+            tag = tag.strip().lower()
+            if tag in self.tags:
+                resolved_tags.append(tag)
+            else:
+                closest = get_close_matches(tag, self.tags, n=1)
+                if closest:
+                    resolved_tags.append(closest[0])
+                elif tag in self.tag_notes.values():
+                    for t_name, t_notes in self.tag_notes.items():
+                        if t_notes == tag:
+                            resolved_tags.append(t_name)
+                            break
+                else:
+                    closest = get_close_matches(tag, self.tags, n=1, cutoff=0.0)
+                    if closest:
+                        resolved_tags.append(closest[0])
+                    else:
+                        raise ValueError(f"无法为 tag_name 找到匹配: {tag}")
+        return resolved_tags
+
+    def _resolve_parameter(self, key, value):
+        """
+        对非空参数进行模糊匹配，返回库中的值。
+        支持 series_id、category_id、tag_names 外的参数（如 frequency、units）。
+        """
+        if value is None:
+            return None
+
+        value = str(value).strip().lower()
+
+        # 处理 frequency
+        if key == "frequency":
+            # 匹配标准值
+            standard_frequencies = self.standard_values["frequency"]
+            if value in standard_frequencies:
+                return value
+            closest = get_close_matches(value, standard_frequencies, n=1, cutoff=0.0)
+            if closest:
+                return closest[0]
+            # 匹配 CSV 中的 frequency_short
+            frequencies = list(set(f for f in self.series_frequencies.values() if f))
+            if frequencies:
+                closest = get_close_matches(value, frequencies, n=1, cutoff=0.0)
+                return closest[0]
+            raise ValueError(f"无法为 frequency 找到匹配: {value}")
+
+        # 处理 units
+        if key == "units":
+            standard_units = self.standard_values["units"]
+            if value in standard_units:
+                return value
+            closest = get_close_matches(value, standard_units, n=1, cutoff=0.0)
+            if closest:
+                return closest[0]
+            raise ValueError(f"无法为 units 找到匹配: {value}")
+
+        # 处理 search_text 或 series_search_text
+        if key in ["search_text", "series_search_text"]:
+            names = list(self.series.keys())
+            if names:
+                closest = get_close_matches(value, names, n=1, cutoff=0.0)
+                return closest[0]
+            raise ValueError(f"无法为 {key} 找到匹配: {value}")
+
+        # 处理其他标准参数
+        if key in self.standard_values:
+            valid_values = self.standard_values[key]
+            if value in valid_values:
+                return value
+            closest = get_close_matches(value, valid_values, n=1, cutoff=0.0)
+            if closest:
+                return closest[0]
+            raise ValueError(f"无法为 {key} 找到匹配: {value}")
+
+        # 其他参数直接返回（例如 observation_start、vintage_dates）
+        return value
+
+    def _build_url(self, endpoint, params):
+        """
+        构建 FRED API URL，忽略 null 参数。
+        """
+        endpoint_info = self.endpoints.get(endpoint)
+        if not endpoint_info:
+            raise ValueError(f"无效端点: {endpoint}")
+
+        url = f"{self.fred_base_url}{endpoint_info['path']}"
+        query_params = [f"api_key={self.fred_api_key}", "file_type=json"]
+
+        for key, value in params.items():
+            if value is not None:
+                if isinstance(value, list):  # 处理 tag_names 等列表参数
+                    value = ";".join(value)
+                elif isinstance(value, bool):  # 处理布尔参数
+                    value = str(value).lower()
+                query_params.append(f"{key}={value}")
+
+        return f"{url}?{'&'.join(query_params)}"
+
+    def _query_fred(self, url):
+        """
+        调用 FRED API，支持重试机制。
+        """
+        def do_request():
+            response = requests.get(url, timeout=10)
+            response.raise_for_status()
+            return response.json()
+
+        max_retries = 5
+        for attempt in range(1, max_retries + 1):
+            try:
+                return do_request()
+            except Exception as e:
+                print(f"[重试 {attempt}/{max_retries}] 错误: {e}")
+                time.sleep(1)
+        return {"error": "超过最大重试次数", "url": url}
+
+    def query(self, nl_query):
+        """
+        处理自然语言查询，返回 FRED API 结果。
+        对所有非空参数进行模糊匹配，确保返回库中的值，无默认值。
+
+        Args:
+            nl_query (str): 自然语言查询，例如“2020年美国月度失业率”。
+
+        Returns:
+            dict: FRED API 返回的 JSON 数据，或错误信息。
+        """
+        # 解析自然语言
+        print("【1/4】解析自然语言...")
+        result = self._extract_parameters(nl_query)
+        print("→ 解析结果:", result)
+        if not result:
+            return {"error": "无法解析自然语言查询"}
+
+        endpoint = result.get("endpoint")
+        params = result.get("parameters", {})
+
+        # 验证端点
+        if endpoint not in self.endpoints:
+            return {"error": f"无效端点: {endpoint}"}
+
+        # 匹配参数
+        print("\n【2/4】匹配参数...")
+        resolved_params = {}
+        try:
+            for key, value in params.items():
+                if value is not None:
+                    if key == "series_id":
+                        resolved_params[key] = self._resolve_series_id(value)
+                        print(f"→ 匹配的 series_id: {resolved_params[key]}")
+                    elif key == "category_id":
+                        resolved_params[key] = self._resolve_category_id(value)
+                        print(f"→ 匹配的 category_id: {resolved_params[key]}")
+                    elif key == "tag_names":
+                        resolved_params[key] = self._resolve_tag_names(value)
+                        print(f"→ 匹配的 tag_names: {resolved_params[key]}")
+                    else:
+                        resolved_params[key] = self._resolve_parameter(key, value)
+                        print(f"→ 匹配的 {key}: {resolved_params[key]}")
+                else:
+                    print(f"→ 参数 {key}: null (跳过匹配)")
+        except ValueError as e:
+            return {"error": str(e)}
+
+        # 验证必填参数
+        required_params = self.endpoints[endpoint]["required"]
+        missing_params = [p for p in required_params if p not in resolved_params or resolved_params[p] is None]
+        if missing_params:
+            return {"error": f"缺少必填参数: {', '.join(missing_params)}"}
+
+        # 构建 URL
+        print("\n【3/4】构建请求...")
+        url = self._build_url(endpoint, resolved_params)
+        print("→ 请求 URL:", url)
+
+        # 请求数据
+        print("\n【4/4】请求数据...")
+        result = self._query_fred(url)
+        print("→ 返回结果:")
+        return result
+
+
+if __name__ == "__main__":
+    # CLI 示例
+    try:
+        nlp = FredNLP()
+        print("请输入你的自然语言请求：")
+        user_query = input("→ ")
+        result = nlp.query(user_query)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    except Exception as e:
+        print(f"[错误] 运行失败: {e}")
